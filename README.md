@@ -4,29 +4,30 @@
 [![License](https://img.shields.io/badge/license-Apache%202.0-lightgrey.svg?style=flat-square)](LICENSE)
 
 System Media Transport Controls (`namespace smtc;`) for the
-[Goose programming language](https://github.com/aardappel/goose), backed on
-Windows by a thin C11 dynamic WinRT/COM bridge with zero link-time OS SDK
-dependencies and clean no-op stubs on Linux and macOS.
+[Goose programming language](https://github.com/aardappel/goose), backed by
+thin C11 dynamic OS bridges with zero link-time OS SDK dependencies across
+Windows (WinRT SMTC), Linux (MPRIS2 over `libdbus-1`), and macOS
+(`MPNowPlayingInfoCenter` / `MPRemoteCommandCenter`).
 
 ## Architecture
 
 `goose-smtc` exposes an opaque generational handle (`SmtcContext`) and UFCS
-API in [`smtc.goose`](smtc.goose) backed by [`shim/smtc_bridge.c`](shim/smtc_bridge.c):
+API in [`smtc.goose`](smtc.goose) backed by [`shim/smtc_abi.h`](shim/smtc_abi.h):
 
-- **Windows**: dynamically loads `combase.dll` (`RoInitialize`, `RoUninitialize`,
-  `RoGetActivationFactory`, `WindowsCreateStringReference`, `WindowsDeleteString`),
-  `ole32.dll` (`CoInitializeEx`, `CoUninitialize`), and `user32.dll`
-  (`RegisterClassExW`, `CreateWindowExW`, `PeekMessageW`, `GetMessageW`,
-  `DispatchMessageW`, `DefWindowProcW`, `PostMessageW`, `DestroyWindow`) at
-  runtime using pure C11 COM vtables (`-std=c11 -Wall -Wextra -mstackrealign`).
-- **Background message-only `HWND`**: runs a dedicated `HWND_MESSAGE` Win32
-  pump thread activating `ISystemMediaTransportControlsInterop::GetForWindow`,
-  enabling `Play`, `Pause`, `Next`, `Previous`, and `Stop`, updating status and
-  `MusicDisplayProperties` (`Title`, `Artist`, `AlbumTitle`), and handling
-  `ButtonPressed` via an agile C11 `ITypedEventHandler` (`IID_IAgileObject`)
-  into a lock-free bounded ring polled by `poll_button(ctx)`.
-- **Linux / macOS**: `#else` stubs return `false` / `SmtcButton.None` so
-  dependent applications and test suites compile and pass cross-platform.
+- **Windows** ([`shim/smtc_bridge.c`](shim/smtc_bridge.c), [`shim/smtc_win_thumb.c`](shim/smtc_win_thumb.c)):
+  dynamically loads `combase.dll`, `ole32.dll`, `user32.dll`, and `shell32.dll`
+  at runtime using pure C11 COM vtables (`-std=c11 -Wall -Wextra -mstackrealign`),
+  attaching to a caller `HWND` or owned background window via
+  `ISystemMediaTransportControlsInterop::GetForWindow`, supporting
+  `ISystemMediaTransportControls2` (timeline, shuffle, repeat, rate),
+  WinRT `InMemoryRandomAccessStream` thumbnails, and agile COM callbacks into
+  a lock-free `SmtcEventRing` polled by `poll_event` / `poll_button`.
+- **Linux** ([`shim/smtc_linux.c`](shim/smtc_linux.c)): dynamically loads
+  `libdbus-1.so.3` via `dlopen` and exposes MPRIS2 (`org.mpris.MediaPlayer2` +
+  `org.mpris.MediaPlayer2.Player`) over the session D-Bus.
+- **macOS** ([`shim/smtc_macos.c`](shim/smtc_macos.c)): dynamically loads
+  `libobjc`, `Foundation`, `AppKit`, and `MediaPlayer` frameworks via `dlopen`
+  to drive `MPNowPlayingInfoCenter` and `MPRemoteCommandCenter`.
 
 ## Quick start
 

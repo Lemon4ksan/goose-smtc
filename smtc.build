@@ -2,12 +2,14 @@
 // Copyright (c) 2026 Lemon4ksan
 
 // goose-smtc package build configuration sidecar: compiles the thin C11 OS
-// System Media Transport Controls shim (`shim/smtc_bridge.c`); Windows WinRT,
-// COM, and User32 DLLs (`combase.dll`, `ole32.dll`, `user32.dll`) are loaded
+// media session shims (`shim/smtc_bridge.c`, `shim/smtc_linux.c`,
+// `shim/smtc_macos.c`). Windows WinRT/COM/User32/Shell32, Linux libdbus-1
+// (MPRIS2), and macOS MediaPlayer/Foundation/AppKit frameworks are loaded
 // dynamically at runtime with zero link-time OS SDK import libraries.
-c_sources_windows = ["shim/smtc_bridge.c"];
-c_sources_linux = ["shim/smtc_bridge.c"];
-c_sources_macos = ["shim/smtc_bridge.c"];
+c_sources_windows = ["shim/smtc_bridge.c", "shim/smtc_win_thumb.c"];
+c_sources_linux = ["shim/smtc_linux.c"];
+c_sources_macos = ["shim/smtc_macos.c"];
+c_libs_linux = ["dl", "pthread"];
 c_flags_cc = ["-std=c11", "-Wall", "-Wextra"];
 c_flags_cc_windows = ["-mstackrealign"];
 c_flags_msvc = ["/std:c11"];
