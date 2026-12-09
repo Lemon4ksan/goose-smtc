@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Lemon4ksan
+
+// goose-smtc package build configuration sidecar: compiles the thin C11 OS
+// System Media Transport Controls shim (`shim/smtc_bridge.c`); Windows WinRT,
+// COM, and User32 DLLs (`combase.dll`, `ole32.dll`, `user32.dll`) are loaded
+// dynamically at runtime with zero link-time OS SDK import libraries.
+c_sources_windows = ["shim/smtc_bridge.c"];
+c_sources_linux = ["shim/smtc_bridge.c"];
+c_sources_macos = ["shim/smtc_bridge.c"];
+c_flags_cc = ["-std=c11", "-Wall", "-Wextra"];
+c_flags_cc_windows = ["-mstackrealign"];
+c_flags_msvc = ["/std:c11"];
+exclude = ["scratch", "vendor", "tools", "tests", "examples"];
