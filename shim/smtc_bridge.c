@@ -1229,6 +1229,9 @@ uint64_t smtc_bridge_open_with_hwnd(SmtcSliceRo app_id, uint64_t hwnd_ptr) {
     (void)smtc_wait_event_pumping(slot->ready_event, SMTC_WAIT_TIMEOUT_MS, hwnd_ptr != 0u);
     if (!smtc_load_u32_acq(&slot->init_ok)) {
         smtc_store_u32_rel(&slot->live_gen, 0u);
+        if (slot->close_event) {
+            SetEvent(slot->close_event);
+        }
         WaitForSingleObject(slot->thread, INFINITE);
         smtc_lock_table();
         CloseHandle(slot->thread);
@@ -1323,14 +1326,16 @@ int32_t smtc_bridge_poll_event(
         return 0;
     }
     SmtcSlot *slot = &g_slots[idx];
-    if (smtc_load_u32_acq(&slot->live_gen) != gen) {
-        return 0;
-    }
+    (void)smtc_inc_i32(&g_slot_cb_in_flight[idx]);
+    int              popped = 0;
     SmtcEventPayload ev;
-    if (!smtc_ring_pop(&slot->ring, &ev)) {
-        return 0;
+    if (smtc_load_u32_acq(&slot->live_gen) == gen &&
+        smtc_ring_pop(&slot->ring, &ev) &&
+        smtc_load_u32_acq(&slot->live_gen) == gen) {
+        popped = 1;
     }
-    if (smtc_load_u32_acq(&slot->live_gen) != gen) {
+    (void)smtc_dec_i32(&g_slot_cb_in_flight[idx]);
+    if (!popped) {
         return 0;
     }
     if (out_kind)   *out_kind   = ev.kind;

@@ -87,9 +87,10 @@ typedef struct {
     double   rate;
 } SmtcMacSlot;
 
-static SmtcMacSlot     g_slots[SMTC_MAX_SLOTS];
-static uint32_t        g_slot_gen[SMTC_MAX_SLOTS];
-static pthread_mutex_t g_table_mu     = PTHREAD_MUTEX_INITIALIZER;
+static SmtcMacSlot      g_slots[SMTC_MAX_SLOTS];
+static uint32_t         g_slot_gen[SMTC_MAX_SLOTS];
+static volatile int32_t g_slot_poll_in_flight[SMTC_MAX_SLOTS];
+static pthread_mutex_t  g_table_mu    = PTHREAD_MUTEX_INITIALIZER;
 static void           *g_target_cls   = NULL;
 static ptrdiff_t       g_handle_ivar  = 0;
 
@@ -425,19 +426,25 @@ static int smtc_mac_ensure_target_class(const SmtcMacApi *api) {
     if (!cls) {
         cls = api->alloc_class_pair(ns_obj, "GooseSmtcMacTarget", 0u);
         if (!cls) return 0;
+#if defined(__LP64__)
+#define SMTC_OBJC_CMD_TYPES "q@:@"
+#else
+#define SMTC_OBJC_CMD_TYPES "l@:@"
+#endif
+
         (void)api->class_add_ivar(cls, "smtcHandle", sizeof(uint64_t), 3u, "Q");
-        (void)api->class_add_method(cls, api->sel_reg("onPlay:"), (void (*)(void))smtc_imp_play, "l@:@");
-        (void)api->class_add_method(cls, api->sel_reg("onPause:"), (void (*)(void))smtc_imp_pause, "l@:@");
-        (void)api->class_add_method(cls, api->sel_reg("onToggle:"), (void (*)(void))smtc_imp_toggle, "l@:@");
-        (void)api->class_add_method(cls, api->sel_reg("onStop:"), (void (*)(void))smtc_imp_stop, "l@:@");
-        (void)api->class_add_method(cls, api->sel_reg("onNext:"), (void (*)(void))smtc_imp_next, "l@:@");
-        (void)api->class_add_method(cls, api->sel_reg("onPrev:"), (void (*)(void))smtc_imp_prev, "l@:@");
-        (void)api->class_add_method(cls, api->sel_reg("onFF:"), (void (*)(void))smtc_imp_ff, "l@:@");
-        (void)api->class_add_method(cls, api->sel_reg("onRew:"), (void (*)(void))smtc_imp_rew, "l@:@");
-        (void)api->class_add_method(cls, api->sel_reg("onPos:"), (void (*)(void))smtc_imp_pos, "l@:@");
-        (void)api->class_add_method(cls, api->sel_reg("onRate:"), (void (*)(void))smtc_imp_rate, "l@:@");
-        (void)api->class_add_method(cls, api->sel_reg("onShuffle:"), (void (*)(void))smtc_imp_shuffle, "l@:@");
-        (void)api->class_add_method(cls, api->sel_reg("onRepeat:"), (void (*)(void))smtc_imp_repeat, "l@:@");
+        (void)api->class_add_method(cls, api->sel_reg("onPlay:"), (void (*)(void))smtc_imp_play, SMTC_OBJC_CMD_TYPES);
+        (void)api->class_add_method(cls, api->sel_reg("onPause:"), (void (*)(void))smtc_imp_pause, SMTC_OBJC_CMD_TYPES);
+        (void)api->class_add_method(cls, api->sel_reg("onToggle:"), (void (*)(void))smtc_imp_toggle, SMTC_OBJC_CMD_TYPES);
+        (void)api->class_add_method(cls, api->sel_reg("onStop:"), (void (*)(void))smtc_imp_stop, SMTC_OBJC_CMD_TYPES);
+        (void)api->class_add_method(cls, api->sel_reg("onNext:"), (void (*)(void))smtc_imp_next, SMTC_OBJC_CMD_TYPES);
+        (void)api->class_add_method(cls, api->sel_reg("onPrev:"), (void (*)(void))smtc_imp_prev, SMTC_OBJC_CMD_TYPES);
+        (void)api->class_add_method(cls, api->sel_reg("onFF:"), (void (*)(void))smtc_imp_ff, SMTC_OBJC_CMD_TYPES);
+        (void)api->class_add_method(cls, api->sel_reg("onRew:"), (void (*)(void))smtc_imp_rew, SMTC_OBJC_CMD_TYPES);
+        (void)api->class_add_method(cls, api->sel_reg("onPos:"), (void (*)(void))smtc_imp_pos, SMTC_OBJC_CMD_TYPES);
+        (void)api->class_add_method(cls, api->sel_reg("onRate:"), (void (*)(void))smtc_imp_rate, SMTC_OBJC_CMD_TYPES);
+        (void)api->class_add_method(cls, api->sel_reg("onShuffle:"), (void (*)(void))smtc_imp_shuffle, SMTC_OBJC_CMD_TYPES);
+        (void)api->class_add_method(cls, api->sel_reg("onRepeat:"), (void (*)(void))smtc_imp_repeat, SMTC_OBJC_CMD_TYPES);
         api->reg_class_pair(cls);
     }
     void *ivar = api->class_get_ivar(cls, "smtcHandle");
@@ -593,12 +600,13 @@ void smtc_bridge_close(uint64_t handle) {
     }
     slot->closing = 1u;
     smtc_store_u32_rel(&slot->live_gen, 0u);
-    while (slot->ops_in_flight > 0u) {
+    while (slot->ops_in_flight > 0u || smtc_load_i32_acq(&g_slot_poll_in_flight[idx]) > 0) {
         pthread_mutex_unlock(&g_table_mu);
         struct timespec ts = { 0, 1000000L };
         nanosleep(&ts, NULL);
         pthread_mutex_lock(&g_table_mu);
     }
+    pthread_mutex_unlock(&g_table_mu);
 
     const SmtcMacApi *api  = &slot->api;
     void             *pool = smtc_msg0(api, api->get_class("NSAutoreleasePool"), "new");
@@ -613,6 +621,7 @@ void smtc_bridge_close(uint64_t handle) {
     if (slot->target)           smtc_msg_void0(api, slot->target, "release");
     if (pool)                   smtc_msg_void0(api, pool, "drain");
 
+    pthread_mutex_lock(&g_table_mu);
     uint32_t next_gen = g_slot_gen[idx] + 1u;
     if (next_gen == 0u) next_gen = 1u;
     g_slot_gen[idx] = next_gen;
@@ -636,10 +645,16 @@ int32_t smtc_bridge_poll_event(
     uint32_t idx = 0u, gen = 0u;
     if (!smtc_mac_parse_handle(handle, &idx, &gen)) return 0;
     SmtcMacSlot *slot = &g_slots[idx];
-    if (smtc_load_u32_acq(&slot->live_gen) != gen) return 0;
+    (void)smtc_inc_i32(&g_slot_poll_in_flight[idx]);
+    int              popped = 0;
     SmtcEventPayload ev;
-    if (!smtc_ring_pop(&slot->ring, &ev)) return 0;
-    if (smtc_load_u32_acq(&slot->live_gen) != gen) return 0;
+    if (smtc_load_u32_acq(&slot->live_gen) == gen &&
+        smtc_ring_pop(&slot->ring, &ev) &&
+        smtc_load_u32_acq(&slot->live_gen) == gen) {
+        popped = 1;
+    }
+    (void)smtc_dec_i32(&g_slot_poll_in_flight[idx]);
+    if (!popped) return 0;
     if (out_kind)   *out_kind   = ev.kind;
     if (out_btn)    *out_btn    = ev.btn;
     if (out_pos_ms) *out_pos_ms = ev.pos_ms;

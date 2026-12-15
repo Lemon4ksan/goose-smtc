@@ -346,18 +346,17 @@ fn poll_event(ctx: SmtcContext&) -> SmtcEvent {
     guard ctx.is_open && ctx.handle != 0 else {
         return SmtcEvent { .. };
     }
+    var ev = SmtcEvent { .. };
     var kind_code:   i32 = 0;
     var btn_code:    i32 = 0;
-    var pos_ms:      u64 = 0;
-    var rate:        f64 = 0.0;
     var enabled_u8:  u8  = 0;
     var repeat_code: i32 = 0;
     let has_ev = native_smtc_poll_event(
         ctx.handle,
         kind_code,
         btn_code,
-        pos_ms,
-        rate,
+        ev.position_ms,
+        ev.rate,
         enabled_u8,
         repeat_code,
     );
@@ -368,18 +367,17 @@ fn poll_event(ctx: SmtcContext&) -> SmtcEvent {
     guard kind != SmtcEventKind.None else {
         return SmtcEvent { .. };
     }
-    return SmtcEvent {
-        kind:        kind,
-        button:      smtc_button_from_code(btn_code),
-        position_ms: pos_ms,
-        rate:        rate,
-        enabled:     enabled_u8 != 0,
-        repeat:      smtc_repeat_mode_from_code(repeat_code),
-    };
+    ev.kind = kind;
+    ev.button = smtc_button_from_code(btn_code);
+    ev.enabled = enabled_u8 != 0;
+    ev.repeat = smtc_repeat_mode_from_code(repeat_code);
+    return ev;
 }
 
 // Polls the next queued media button press cleanly on top of `poll_event`.
 // Returns `SmtcButton.None` when no button event is queued or `ctx` is closed.
+// Note: non-button events (`SeekMs`, `SetRate`, `SetShuffle`, `SetRepeat`) are
+// consumed and discarded by `poll_button`; use `poll_event()` to handle all events.
 //
 // Example:
 //   let btn = ctx.poll_button();

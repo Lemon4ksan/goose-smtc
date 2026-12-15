@@ -38,6 +38,14 @@ lit pattern="tests" *args:
 lit pattern="tests" *args:
     $env:GOOSE_CC = (Resolve-Path tools/gcc_noavx.cmd).Path; goose-lit "{{ pattern }}" {{ args }}
 
+[unix]
+test-c:
+    mkdir -p bin && cc -std=c11 -Wall -Wextra -Werror tests/smtc_ring_test.c -o bin/smtc_ring_test -lm && ./bin/smtc_ring_test
+
+[windows]
+test-c:
+    New-Item -ItemType Directory -Force -Path bin | Out-Null; gcc -std=c11 -Wall -Wextra -Werror tests/smtc_ring_test.c -o bin/smtc_ring_test.exe -lm; ./bin/smtc_ring_test.exe
+
 crap target="." threshold="25.0":
     goose-lit crap "{{ target }}" --threshold {{ threshold }}
 

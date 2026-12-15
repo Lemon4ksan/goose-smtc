@@ -117,6 +117,7 @@ typedef struct {
     int32_t  status;
     int32_t  media_type;
     uint64_t pos_ms;
+    uint64_t pos_mono_ms;
     uint64_t dur_ms;
     uint8_t  shuffle;
     int32_t  repeat;
@@ -124,9 +125,35 @@ typedef struct {
     uint32_t dirty_mask;
 } SmtcLinuxSlot;
 
-static SmtcLinuxSlot   g_slots[SMTC_MAX_SLOTS];
-static uint32_t        g_slot_gen[SMTC_MAX_SLOTS];
-static pthread_mutex_t g_table_mu = PTHREAD_MUTEX_INITIALIZER;
+static SmtcLinuxSlot    g_slots[SMTC_MAX_SLOTS];
+static uint32_t         g_slot_gen[SMTC_MAX_SLOTS];
+static volatile int32_t g_slot_poll_in_flight[SMTC_MAX_SLOTS];
+static pthread_mutex_t  g_table_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static uint64_t smtc_linux_now_mono_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0ULL;
+    }
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static uint64_t smtc_linux_effective_pos_ms(const SmtcLinuxSlot *slot) {
+    uint64_t pos = slot->pos_ms;
+    if (slot->status == SMTC_STATUS_PLAYING && slot->pos_mono_ms > 0ULL) {
+        uint64_t now = smtc_linux_now_mono_ms();
+        if (now > slot->pos_mono_ms) {
+            double delta = (double)(now - slot->pos_mono_ms) * slot->rate;
+            if (delta > 0.0) {
+                pos += (uint64_t)delta;
+            }
+        }
+    }
+    if (slot->dur_ms > 0ULL && pos > slot->dur_ms) {
+        pos = slot->dur_ms;
+    }
+    return pos;
+}
 
 static int smtc_dbus_sym(void *lib, void *out, const char *name) {
     void *sym = dlsym(lib, name);
@@ -344,7 +371,7 @@ static int smtc_dbus_append_player_prop(const SmtcLinuxSlot *slot, SmtcDBusIter 
             return 1;
         }
     } else if (strcmp(prop, "Position") == 0) {
-        int64_t pos_us = (int64_t)(slot->pos_ms * 1000ULL);
+        int64_t pos_us = (int64_t)(smtc_linux_effective_pos_ms(slot) * 1000ULL);
         if (api->iter_open_container(iter, 'v', "x", &var)) {
             (void)api->iter_append_basic(&var, 'x', &pos_us);
             (void)api->iter_close_container(iter, &var);
@@ -360,9 +387,16 @@ static int smtc_dbus_append_player_prop(const SmtcLinuxSlot *slot, SmtcDBusIter 
             (void)api->iter_close_container(iter, &var);
             return 1;
         }
+    } else if (strcmp(prop, "CanSeek") == 0) {
+        uint32_t can_seek = slot->dur_ms > 0ULL ? 1u : 0u;
+        if (api->iter_open_container(iter, 'v', "b", &var)) {
+            (void)api->iter_append_basic(&var, 'b', &can_seek);
+            (void)api->iter_close_container(iter, &var);
+            return 1;
+        }
     } else if (strcmp(prop, "CanGoNext") == 0 || strcmp(prop, "CanGoPrevious") == 0 ||
                strcmp(prop, "CanPlay") == 0 || strcmp(prop, "CanPause") == 0 ||
-               strcmp(prop, "CanSeek") == 0 || strcmp(prop, "CanControl") == 0) {
+               strcmp(prop, "CanControl") == 0) {
         uint32_t yes = 1u;
         if (api->iter_open_container(iter, 'v', "b", &var)) {
             (void)api->iter_append_basic(&var, 'b', &yes);
@@ -529,6 +563,16 @@ static int smtc_linux_msg_handler(void *conn, void *msg, void *user_data) {
                             (void)api->iter_close_container(&app, &var);
                             ok = 1;
                         }
+                    } else if (strcmp(req_prop, "SupportedUriSchemes") == 0 ||
+                               strcmp(req_prop, "SupportedMimeTypes") == 0) {
+                        SmtcDBusIter var, arr;
+                        if (api->iter_open_container(&app, 'v', "as", &var)) {
+                            if (api->iter_open_container(&var, 'a', "s", &arr)) {
+                                (void)api->iter_close_container(&var, &arr);
+                            }
+                            (void)api->iter_close_container(&app, &var);
+                            ok = 1;
+                        }
                     }
                 }
             }
@@ -588,7 +632,7 @@ static int smtc_linux_msg_handler(void *conn, void *msg, void *user_data) {
                 int64_t off_us = 0;
                 api->iter_get_basic(&it, &off_us);
                 pthread_mutex_lock(&slot->mu);
-                int64_t cur = (int64_t)slot->pos_ms;
+                int64_t cur = (int64_t)smtc_linux_effective_pos_ms(slot);
                 pthread_mutex_unlock(&slot->mu);
                 int64_t next_ms = cur + off_us / 1000;
                 smtc_ring_push_seek(&slot->ring, next_ms > 0 ? (uint64_t)next_ms : 0ULL);
@@ -651,7 +695,7 @@ static void smtc_linux_emit_dirty(SmtcLinuxSlot *slot) {
         seeked_sig = api->msg_new_signal(SMTC_DBUS_OBJ_PATH, SMTC_DBUS_IFACE_PLAYER, "Seeked");
         if (seeked_sig) {
             SmtcDBusIter it;
-            int64_t      pos_us = (int64_t)(slot->pos_ms * 1000ULL);
+            int64_t      pos_us = (int64_t)(smtc_linux_effective_pos_ms(slot) * 1000ULL);
             api->iter_init_append(seeked_sig, &it);
             (void)api->iter_append_basic(&it, 'x', &pos_us);
         }
@@ -747,6 +791,7 @@ static void *smtc_linux_thread(void *param) {
     while (smtc_load_u32_acq(&slot->live_gen) == gen && !smtc_load_u32_acq(&slot->closing)) {
         smtc_linux_emit_dirty(slot);
         if (!slot->api.conn_read_write_dispatch(slot->conn, SMTC_DBUS_DISPATCH_TIMEOUT_MS)) {
+            smtc_store_u32_rel(&slot->live_gen, 0u);
             break;
         }
     }
@@ -793,7 +838,7 @@ static SmtcLinuxSlot *smtc_linux_acquire(uint64_t handle, uint32_t *out_gen) {
     if (!smtc_linux_parse_handle(handle, &idx, &gen)) return NULL;
     pthread_mutex_lock(&g_table_mu);
     SmtcLinuxSlot *slot = &g_slots[idx];
-    if (!slot->active || slot->closing || slot->generation != gen) {
+    if (!slot->active || slot->closing || slot->generation != gen || smtc_load_u32_acq(&slot->live_gen) != gen) {
         pthread_mutex_unlock(&g_table_mu);
         return NULL;
     }
@@ -895,7 +940,7 @@ void smtc_bridge_close(uint64_t handle) {
     }
     slot->closing = 1u;
     smtc_store_u32_rel(&slot->live_gen, 0u);
-    while (slot->ops_in_flight > 0u) {
+    while (slot->ops_in_flight > 0u || smtc_load_i32_acq(&g_slot_poll_in_flight[idx]) > 0) {
         pthread_mutex_unlock(&g_table_mu);
         struct timespec ts = { 0, 1000000L };
         nanosleep(&ts, NULL);
@@ -934,10 +979,16 @@ int32_t smtc_bridge_poll_event(
     uint32_t idx = 0u, gen = 0u;
     if (!smtc_linux_parse_handle(handle, &idx, &gen)) return 0;
     SmtcLinuxSlot *slot = &g_slots[idx];
-    if (smtc_load_u32_acq(&slot->live_gen) != gen) return 0;
+    (void)smtc_inc_i32(&g_slot_poll_in_flight[idx]);
+    int              popped = 0;
     SmtcEventPayload ev;
-    if (!smtc_ring_pop(&slot->ring, &ev)) return 0;
-    if (smtc_load_u32_acq(&slot->live_gen) != gen) return 0;
+    if (smtc_load_u32_acq(&slot->live_gen) == gen &&
+        smtc_ring_pop(&slot->ring, &ev) &&
+        smtc_load_u32_acq(&slot->live_gen) == gen) {
+        popped = 1;
+    }
+    (void)smtc_dec_i32(&g_slot_poll_in_flight[idx]);
+    if (!popped) return 0;
     if (out_kind)   *out_kind   = ev.kind;
     if (out_btn)    *out_btn    = ev.btn;
     if (out_pos_ms) *out_pos_ms = ev.pos_ms;
@@ -953,6 +1004,8 @@ int32_t smtc_bridge_set_status(uint64_t handle, int32_t status) {
     SmtcLinuxSlot *slot = smtc_linux_acquire(handle, &gen);
     if (!slot) return 0;
     pthread_mutex_lock(&slot->mu);
+    slot->pos_ms      = smtc_linux_effective_pos_ms(slot);
+    slot->pos_mono_ms = smtc_linux_now_mono_ms();
     slot->status      = status;
     slot->dirty_mask |= SMTC_DIRTY_STATUS;
     pthread_mutex_unlock(&slot->mu);
@@ -998,9 +1051,25 @@ int32_t smtc_bridge_set_timeline(uint64_t handle, uint64_t pos_ms, uint64_t dur_
     SmtcLinuxSlot *slot = smtc_linux_acquire(handle, &gen);
     if (!slot) return 0;
     pthread_mutex_lock(&slot->mu);
-    slot->pos_ms      = (dur_ms > 0u && pos_ms > dur_ms) ? dur_ms : pos_ms;
+    uint64_t eff_pos  = (dur_ms > 0u && pos_ms > dur_ms) ? dur_ms : pos_ms;
+    uint64_t expected = smtc_linux_effective_pos_ms(slot);
+    int      seeked   = 0;
+    if (slot->status == SMTC_STATUS_PLAYING) {
+        if (eff_pos > expected + 2000ULL || expected > eff_pos + 2000ULL) {
+            seeked = 1;
+        }
+    } else if (eff_pos != slot->pos_ms) {
+        seeked = 1;
+    }
+    if (dur_ms != slot->dur_ms) {
+        slot->dirty_mask |= SMTC_DIRTY_METADATA;
+    }
+    if (seeked) {
+        slot->dirty_mask |= SMTC_DIRTY_SEEKED;
+    }
+    slot->pos_ms      = eff_pos;
+    slot->pos_mono_ms = smtc_linux_now_mono_ms();
     slot->dur_ms      = dur_ms;
-    slot->dirty_mask |= SMTC_DIRTY_METADATA | SMTC_DIRTY_SEEKED;
     pthread_mutex_unlock(&slot->mu);
     smtc_linux_release(slot);
     return 1;
@@ -1037,6 +1106,8 @@ int32_t smtc_bridge_set_rate(uint64_t handle, double rate) {
     SmtcLinuxSlot *slot = smtc_linux_acquire(handle, &gen);
     if (!slot) return 0;
     pthread_mutex_lock(&slot->mu);
+    slot->pos_ms      = smtc_linux_effective_pos_ms(slot);
+    slot->pos_mono_ms = smtc_linux_now_mono_ms();
     slot->rate        = rate;
     slot->dirty_mask |= SMTC_DIRTY_RATE;
     pthread_mutex_unlock(&slot->mu);

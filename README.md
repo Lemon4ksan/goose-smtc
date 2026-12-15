@@ -27,13 +27,15 @@ API in [`smtc.goose`](smtc.goose) backed by [`shim/smtc_abi.h`](shim/smtc_abi.h)
   `org.mpris.MediaPlayer2.Player`) over the session D-Bus.
 - **macOS** ([`shim/smtc_macos.c`](shim/smtc_macos.c)): dynamically loads
   `libobjc`, `Foundation`, `AppKit`, and `MediaPlayer` frameworks via `dlopen`
-  to drive `MPNowPlayingInfoCenter` and `MPRemoteCommandCenter`.
+  to drive `MPNowPlayingInfoCenter` and `MPRemoteCommandCenter` (remote
+  command callbacks require an active Cocoa/CFRunLoop event loop in the host
+  process).
 
 ## Quick start
 
 ```goose
 import std;
-import smtc from "../goose-smtc";
+import smtc from "github.com/Lemon4ksan/goose-smtc@v0.1.0";
 
 fn main() {
     var ctx, ok = smtc::smtc_open("my-player");
@@ -57,6 +59,7 @@ just license-check
 just fmt-check
 just check
 just test
+just test-c
 just lint
 ```
 
