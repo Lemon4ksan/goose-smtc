@@ -49,7 +49,7 @@ jobs:
       - name: Check Goose SLOC & smells
         run: goose-lit sloc . --smells --bce --check-smells
 
-  c-shims:
+  tests:
     strategy:
       fail-fast: false
       matrix:
@@ -82,15 +82,6 @@ jobs:
           fi
           "$CC" -std=c11 -Wall -Wextra -Werror tests/smtc_ring_test.c -o bin/smtc_ring_test -lm
           ./bin/smtc_ring_test
-
-  tests:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
       - uses: ./.github/actions/setup-goose
       - name: Install goose-lit v0.1.0
         shell: bash
