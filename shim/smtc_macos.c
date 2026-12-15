@@ -3,6 +3,11 @@
 
 // shim/smtc_macos.c - Thin C11 macOS MediaPlayer bridge (dlopen objc/Foundation/AppKit/MediaPlayer).
 
+#ifdef __APPLE__
+#ifndef _DARWIN_C_SOURCE
+#define _DARWIN_C_SOURCE 1
+#endif
+#endif
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
