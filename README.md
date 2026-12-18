@@ -2,12 +2,15 @@
 
 [![Goose Language](https://img.shields.io/badge/lang-goose-blue.svg?style=flat-square)](https://github.com/aardappel/goose)
 [![License](https://img.shields.io/badge/license-Apache%202.0-lightgrey.svg?style=flat-square)](LICENSE)
+[![CI](https://img.shields.io/github/actions/workflow/status/Lemon4ksan/goose-smtc/ci.yml?branch=main&style=flat-square)](https://github.com/Lemon4ksan/goose-smtc/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Lemon4ksan/goose-smtc?style=flat-square)](https://github.com/Lemon4ksan/goose-smtc/releases)
 
 System Media Transport Controls (`namespace smtc;`) for the
-[Goose programming language](https://github.com/aardappel/goose), backed by
-thin C11 dynamic OS bridges with zero link-time OS SDK dependencies across
-Windows (WinRT SMTC), Linux (MPRIS2 over `libdbus-1`), and macOS
-(`MPNowPlayingInfoCenter` / `MPRemoteCommandCenter`).
+[Goose programming language](https://github.com/aardappel/goose) (`v2026.5+`;
+Linux x64, macOS arm64, Windows x64), backed by thin C11 dynamic OS bridges
+with zero link-time OS SDK dependencies across Windows (WinRT SMTC), Linux
+(MPRIS2 over `libdbus-1`), and macOS (`MPNowPlayingInfoCenter` /
+`MPRemoteCommandCenter`).
 
 ## Architecture
 
