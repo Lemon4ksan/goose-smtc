@@ -94,8 +94,6 @@ Remote offload via `laptop-run`:
 - `shim/smtc_bridge.c:242`, `shim/smtc_linux.c:147`, `shim/smtc_macos.c:111`:
   17 C `static` mutable globals are duplicated across the three platform shims;
   process isolation is required when combining C-backed tests.
-- `session/sim.goose`: `goose-lit sloc` reports 1 `u64_loop` smell (exits 0 with
-  `--check-smells`).
 - `tools/gcc_noavx.cmd:5,18`: uses `enabledelayedexpansion` over `%*` and
   invokes `clutch.exe` without `-mno-avx`.
 

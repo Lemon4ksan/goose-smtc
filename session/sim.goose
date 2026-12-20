@@ -59,10 +59,10 @@ fn rng_next(rng: SimRng&) -> u64 {
 
 fn hash_u64(h: u64, v: u64) -> u64 {
     var out = h;
-    for i in 8 {
-        let shift = (i as u64) * 8;
-        let b = (v >> shift) & 0xFF;
-        out = (out ^ b) * 0x100000001B3;
+    var x = v;
+    for _ in 8 {
+        out = (out ^ (x & 0xFF)) * 0x100000001B3;
+        x = x >> 8;
     }
     return out;
 }
@@ -398,7 +398,7 @@ fn run_sim(seed: u64, steps: u32) -> SimReport {
     var ack_head:      u32           = 0;
     var pending_close: u32           = 0;
     var stale_gen:     u32           = 0;
-    var seq_counter:   u64           = 1;
+    var seq_counter:   i64           = 1;
 
     let step_count: i64 = steps;
     for step_i in step_count {
@@ -428,8 +428,10 @@ fn run_sim(seed: u64, steps: u32) -> SimReport {
             };
             input_gen = g;
             let dup = (r % 5) == 0 && st.has_event_seq;
-            let seq = if dup { st.last_event_seq } else {
-                let s = seq_counter;
+            let seq: u64 = if dup {
+                st.last_event_seq
+            } else {
+                let s = seq_counter as u64;
                 seq_counter += 1;
                 s
             };
@@ -477,7 +479,7 @@ fn run_sim(seed: u64, steps: u32) -> SimReport {
             n = step(st, SessionInput.TeardownComplete { gen: g }, fx_buf);
         }
 
-        // Prevent unused warning on loop index while folding step progress into trace hash.
+        // Fold step progress into trace hash.
         rep.trace_hash = hash_u64(rep.trace_hash, step_i as u64);
         record_outputs(rep, st, fx_buf, n, ack_q, ack_head, pending_close, expect_non_btn, prev_phase, prev_live_gen, input_gen);
     }
