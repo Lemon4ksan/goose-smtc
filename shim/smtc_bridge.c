@@ -10,6 +10,25 @@
 #include <stdlib.h>
 #include "smtc_win_internal.h"
 
+// === windows smtc bridge ===
+// Caller Thread                    STA/MTA Pump Thread (smtc_pump_thread)
+// +------------+  call_mu/data_mu  +------------------------------------+
+// | set_*()    | ----------------> | wake_event -> smtc_apply_pending() |
+// | (pending_) | <---------------- | apply_event <- last_apply_ok       |
+// +------------+                   +------------------------------------+
+//                                    |                              ^
+//                                    v                              |
+//                              WinRT SMTC / DisplayUpdater    agile COM
+//                              (owned HWND or ext_hwnd)     ITypedEventHandler
+//                                                                   |
+//                                                                   v
+// +------------+   smtc_ring_pop   +------------------------------------+
+// | poll_event | <---------------- | SmtcEventRing (lock-free MPMC 64)  |
+// +------------+                   +------------------------------------+
+//
+// Teardown: live_gen=0 -> wait idle_event -> close_event -> join thread ->
+//           wait g_slot_cb_in_flight==0 -> bump g_slot_gen -> memset slot.
+
 #define SMTC_WIN_BTN_PLAY         0
 #define SMTC_WIN_BTN_PAUSE        1
 #define SMTC_WIN_BTN_STOP         2
@@ -217,6 +236,9 @@ typedef struct {
     SmtcGuid                    iid;
 } SmtcTypedHandler;
 
+// Invariant(file:shim/smtc_abi.h#L30): g_slots holds SMTC_MAX_SLOTS entries indexed by
+// (handle_low - 1) and fenced by live_gen and g_slot_cb_in_flight.
+// Cost: freeing or reusing a slot while a COM callback or poll holds it causes use-after-free.
 static SmtcSlot         g_slots[SMTC_MAX_SLOTS];
 static uint32_t         g_slot_gen[SMTC_MAX_SLOTS];
 static volatile int32_t g_slot_cb_in_flight[SMTC_MAX_SLOTS];
@@ -250,6 +272,9 @@ static int smtc_load_sym(HMODULE lib, void *fn_ptr_out, const char *name) {
     return 1;
 }
 
+// Defense(dll-hijack): load system DLLs with LOAD_LIBRARY_SEARCH_SYSTEM32 before falling back
+// to LoadLibraryW only on ERROR_INVALID_PARAMETER.
+// Cost: searching the working directory first allows side-loaded DLL execution.
 static HMODULE smtc_load_sys_dll(const wchar_t *name) {
     HMODULE h = LoadLibraryExW(name, NULL, SMTC_LOAD_LIB_SEARCH_SYS32);
     if (!h && GetLastError() == ERROR_INVALID_PARAMETER) {
@@ -325,6 +350,9 @@ static int smtc_utf8_to_utf16(SmtcSliceRo s, wchar_t *dst, size_t dst_cap, uint3
     if (!s.data) {
         return 0;
     }
+    // Quirk(win32-utf16): caps input UTF-8 bytes at dst_cap - 1 wchar units and drops trailing
+    // unpaired high surrogates after MultiByteToWideChar.
+    // Cost: leaving a lone high surrogate produces malformed UTF-16 passed to WinRT HSTRING.
     size_t ulen = (size_t)s.len;
     if (ulen > dst_cap - 1u) {
         ulen = dst_cap - 1u;
@@ -378,6 +406,9 @@ static HRESULT STDMETHODCALLTYPE smtc_handler_qi(void *This, const SmtcGuid *rii
     }
     *ppvObject          = NULL;
     SmtcTypedHandler *h = (SmtcTypedHandler *)This;
+    // Quirk(winrt-agile): advertise IAgileObject so WinRT invokes ITypedEventHandler directly
+    // without marshaling back onto the STA window queue.
+    // Cost: omitting IAgileObject forces cross-apartment marshaling or stalls callbacks on close.
     if (smtc_guid_eq(riid, &SMTC_IID_IUNKNOWN) ||
         smtc_guid_eq(riid, &SMTC_IID_IAGILEOBJECT) ||
         (h != NULL && smtc_guid_eq(riid, &h->iid))) {
@@ -435,6 +466,9 @@ static HRESULT STDMETHODCALLTYPE smtc_handler_invoke(void *This, void *sender, v
     if (idx >= SMTC_MAX_SLOTS) {
         return S_OK;
     }
+    // Defense(callback-uaf): increment g_slot_cb_in_flight before reading slot->live_gen so
+    // smtc_bridge_close waits until every in-flight COM callback exits.
+    // Cost: slot reset or reuse races with Invoke and corrupts the event ring.
     (void)smtc_inc_i32(&g_slot_cb_in_flight[idx]);
     if (smtc_load_u32_acq(&h->slot->live_gen) == h->slot_gen) {
         switch (h->event_kind) {
@@ -685,6 +719,9 @@ static int smtc_apply_pending(
     uint32_t artist_len = 0u;
     uint32_t album_len  = 0u;
 
+    // Invariant(file:shim/smtc_bridge.c#L781): snapshot and apply media_type_dirty before
+    // meta_dirty so DisplayUpdater updates the matching property group before Update().
+    // Cost: writing music or video properties under the previous type discards metadata.
     EnterCriticalSection(&slot->data_mu);
     if (slot->media_type_dirty) {
         do_media_type          = 1;
@@ -824,6 +861,9 @@ static DWORD WINAPI smtc_pump_thread(LPVOID param) {
         goto fail_init;
     }
 
+    // Quirk(winrt-apartment): retry RoInitialize as multithreaded when single-threaded returns
+    // RPC_E_CHANGED_MODE on a thread already initialized in another apartment.
+    // Cost: aborting on RPC_E_CHANGED_MODE breaks SMTC activation inside MTA hosts.
     HRESULT hr_ro = slot->api.RoInitialize(SMTC_RO_INIT_SINGLETHREADED);
     if (hr_ro == SMTC_RPC_E_CHANGED_MODE) {
         hr_ro = slot->api.RoInitialize(SMTC_RO_INIT_MULTITHREADED);
@@ -881,6 +921,9 @@ static DWORD WINAPI smtc_pump_thread(LPVOID param) {
         goto fail_init;
     }
 
+    // Quirk(win32-smtc): fall back from HWND_MESSAGE to a hidden WS_POPUP tool window when
+    // GetForWindow rejects a message-only window handle.
+    // Cost: headless callers without an external HWND fail SMTC binding on those Windows builds.
     hr = interop->lpVtbl->GetForWindow(interop, target_hwnd, &SMTC_IID_SMTC, (void **)&smtc);
     if ((FAILED(hr) || !smtc) && owns_hwnd) {
         slot->api.DestroyWindow(owned_hwnd);
@@ -1263,6 +1306,9 @@ void smtc_bridge_close(uint64_t handle) {
         smtc_unlock_table();
         return;
     }
+    // Invariant(file:shim/smtc_bridge.c#L472): zero live_gen before waiting on idle_ev, thread
+    // exit, and g_slot_cb_in_flight to reach zero.
+    // Cost: callbacks or callers could still mutate slot state or push events during teardown.
     slot->closing = 1u;
     smtc_store_u32_rel(&slot->live_gen, 0u);
     if (slot->ops_in_flight == 0u) {
@@ -1326,6 +1372,9 @@ int32_t smtc_bridge_poll_event(
         return 0;
     }
     SmtcSlot *slot = &g_slots[idx];
+    // Defense(poll-uaf): increment g_slot_cb_in_flight before checking live_gen and popping
+    // from slot->ring so smtc_bridge_close waits for active pollers to exit.
+    // Cost: clearing the slot while polling races with smtc_ring_pop and reads stale state.
     (void)smtc_inc_i32(&g_slot_cb_in_flight[idx]);
     int              popped = 0;
     SmtcEventPayload ev;
