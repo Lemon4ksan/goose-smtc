@@ -80,5 +80,11 @@ license-fix:
 lint:
     ruff check tools/
 
+logbook:
+    python tools/logbook.py
+
+logbook-check:
+    python tools/logbook.py --check
+
 sloc target=".":
     goose-lit sloc "{{ target }}" --smells --bce

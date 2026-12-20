@@ -38,6 +38,22 @@
 #define SMTC_DIRTY_RATE     (1u << 4)
 #define SMTC_DIRTY_SEEKED   (1u << 5)
 
+// === linux mpris2 bridge ===
+// Caller Thread                 D-Bus Dispatch Thread (smtc_linux_thread)
+// +------------+   slot->mu     +---------------------------------------+
+// | set_*()    | -------------> | smtc_linux_emit_dirty()               |
+// | dirty_mask |                | conn_read_write_dispatch(50 ms)       |
+// +------------+                +---------------------------------------+
+//                                 |                                   ^
+//                                 v                                   |
+//                           libdbus-1.so.3 (dlopen)              D-Bus calls
+//                           PropertiesChanged / Seeked     org.mpris.MediaPlayer2
+//                                                                     |
+//                                                                     v
+// +------------+  smtc_ring_pop +---------------------------------------+
+// | poll_event | <------------- | SmtcEventRing (lock-free MPMC 64)     |
+// +------------+                +---------------------------------------+
+
 typedef struct {
     const char *name;
     const char *message;
@@ -125,6 +141,9 @@ typedef struct {
     uint32_t dirty_mask;
 } SmtcLinuxSlot;
 
+// Invariant(file:shim/smtc_abi.h#L30): g_slots keeps SMTC_MAX_SLOTS entries fenced by
+// live_gen and g_slot_poll_in_flight before memset on close.
+// Cost: concurrent poll_event could pop from a cleared or reused event ring.
 static SmtcLinuxSlot    g_slots[SMTC_MAX_SLOTS];
 static uint32_t         g_slot_gen[SMTC_MAX_SLOTS];
 static volatile int32_t g_slot_poll_in_flight[SMTC_MAX_SLOTS];
@@ -155,6 +174,9 @@ static uint64_t smtc_linux_effective_pos_ms(const SmtcLinuxSlot *slot) {
     return pos;
 }
 
+// Defense(strict-aliasing): copy dlsym void pointers into typed function pointers via memcpy
+// instead of direct pointer casts.
+// Cost: ISO C11 forbids object-to-function casts and triggers strict compiler warnings/errors.
 static int smtc_dbus_sym(void *lib, void *out, const char *name) {
     void *sym = dlsym(lib, name);
     if (!sym) {
@@ -459,6 +481,9 @@ static void smtc_dbus_append_player_dict(const SmtcLinuxSlot *slot, SmtcDBusIter
 static int smtc_linux_msg_handler(void *conn, void *msg, void *user_data) {
     SmtcLinuxSlot     *slot = (SmtcLinuxSlot *)user_data;
     const SmtcDBusApi *api  = &slot->api;
+    // Defense(gen-fence): ignore D-Bus method calls once live_gen no longer matches
+    // slot->generation during disconnect or close.
+    // Cost: late MPRIS2 calls could enqueue events into a tearing-down or reused slot.
     if (smtc_load_u32_acq(&slot->live_gen) != slot->generation) {
         return SMTC_DBUS_HANDLER_NOT_HANDLED;
     }
@@ -665,6 +690,9 @@ static void smtc_linux_emit_dirty(SmtcLinuxSlot *slot) {
     void              *props_sig  = NULL;
     void              *seeked_sig = NULL;
 
+    // Invariant(file:shim/smtc_abi.h#L161): clear slot->dirty_mask under slot->mu before
+    // sending D-Bus signals after releasing the lock.
+    // Cost: holding slot->mu across conn_send stalls callers while D-Bus socket I/O blocks.
     pthread_mutex_lock(&slot->mu);
     uint32_t mask = slot->dirty_mask;
     if (mask == 0u) {
@@ -760,6 +788,9 @@ static void *smtc_linux_thread(void *param) {
         slot->api.error_free(&err);
         goto cleanup;
     }
+    // Quirk(libdbus): disable exit-on-disconnect on the private session connection so bus
+    // restarts do not terminate the host process.
+    // Cost: session D-Bus loss would abort the entire player process via _exit.
     slot->api.conn_set_exit_on_disconnect(slot->conn, 0u);
 
     smtc_format_bus_name(slot->app_id, idx, gen, 0, slot->bus_name, sizeof(slot->bus_name));
@@ -1054,6 +1085,9 @@ int32_t smtc_bridge_set_timeline(uint64_t handle, uint64_t pos_ms, uint64_t dur_
     uint64_t eff_pos  = (dur_ms > 0u && pos_ms > dur_ms) ? dur_ms : pos_ms;
     uint64_t expected = smtc_linux_effective_pos_ms(slot);
     int      seeked   = 0;
+    // Quirk(mpris2-seek): emit Seeked only when playing position jumps past a 2000 ms drift
+    // window or changes while non-playing.
+    // Cost: emitting Seeked on periodic ticks floods D-Bus clients and causes scrubber jitter.
     if (slot->status == SMTC_STATUS_PLAYING) {
         if (eff_pos > expected + 2000ULL || expected > eff_pos + 2000ULL) {
             seeked = 1;
@@ -1117,6 +1151,9 @@ int32_t smtc_bridge_set_rate(uint64_t handle, double rate) {
 
 int32_t smtc_bridge_set_thumbnail(uint64_t handle, SmtcSliceRo img) {
     if (img.len < 0 || (uint64_t)img.len > SMTC_MAX_THUMB_BYTES || (img.len > 0 && !img.data)) return 0;
+    // Defense(thumb-alloc): encode art data URL before taking g_table_mu or slot->mu and
+    // free it if acquiring the handle fails.
+    // Cost: holding mutexes during base64 encoding stalls D-Bus replies and risks leaks on close.
     char *url = (img.len > 0) ? smtc_encode_art_data_url(img.data, (size_t)img.len) : NULL;
     if (img.len > 0 && !url) return 0;
     uint32_t gen = 0u;

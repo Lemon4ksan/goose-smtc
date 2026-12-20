@@ -29,6 +29,19 @@
 #define SMTC_MAC_CMD_SUCCESS    0L
 #define SMTC_MAC_CMD_FAILED     200L
 
+// === macos mediaplayer bridge ===
+// Caller Thread                 ObjC Runtime (dlopen libobjc/AppKit/MediaPlayer)
+// +------------+   slot->mu     +----------------------------------------------+
+// | set_*()    | -------------> | MPNowPlayingInfoCenter (copied dict snapshot)|
+// +------------+                | MPRemoteCommandCenter  (GooseSmtcMacTarget)  |
+//                               +----------------------------------------------+
+//                                                  |
+//                                   smtcHandle ivar (u64 gen|idx)
+//                                                  v
+// +------------+  smtc_ring_pop +----------------------------------------------+
+// | poll_event | <------------- | smtc_mac_acquire() -> SmtcEventRing (MPMC 64)|
+// +------------+                +----------------------------------------------+
+
 typedef struct {
     double width;
     double height;
@@ -92,6 +105,9 @@ typedef struct {
     double   rate;
 } SmtcMacSlot;
 
+// Invariant(file:shim/smtc_abi.h#L30): g_slots holds SMTC_MAX_SLOTS entries fenced by
+// live_gen, ops_in_flight, and g_slot_poll_in_flight.
+// Cost: target callbacks or pollers could read zeroed Objective-C pointers after close.
 static SmtcMacSlot      g_slots[SMTC_MAX_SLOTS];
 static uint32_t         g_slot_gen[SMTC_MAX_SLOTS];
 static volatile int32_t g_slot_poll_in_flight[SMTC_MAX_SLOTS];
@@ -251,6 +267,9 @@ static void smtc_mac_release(SmtcMacSlot *slot) {
     pthread_mutex_unlock(&g_table_mu);
 }
 
+// Defense(objc-uaf): store the generational u64 handle in the smtcHandle ivar rather than a
+// raw SmtcMacSlot pointer.
+// Cost: remote command callbacks firing after close would dereference a stale or reused slot.
 static SmtcMacSlot *smtc_mac_from_target(void *self, uint32_t *out_gen) {
     if (!self || g_handle_ivar == 0) return NULL;
     uint64_t handle = 0u;
@@ -262,6 +281,9 @@ static void (*g_art_msg_send)(void) = NULL;
 static void *g_sel_retain           = NULL;
 static void *g_sel_release          = NULL;
 
+// Quirk(macos-blocks): construct a stack block descriptor with retain and release helpers for
+// initWithBoundsSize:requestHandler: because C11 lacks Objective-C block syntax.
+// Cost: copying the block without retain/release leaks or crashes on NSImage use-after-free.
 static void smtc_art_block_copy(void *dst_raw, const void *src_raw) {
     SmtcArtBlock       *dst = (SmtcArtBlock *)dst_raw;
     const SmtcArtBlock *src = (const SmtcArtBlock *)src_raw;
@@ -431,6 +453,9 @@ static int smtc_mac_ensure_target_class(const SmtcMacApi *api) {
     if (!cls) {
         cls = api->alloc_class_pair(ns_obj, "GooseSmtcMacTarget", 0u);
         if (!cls) return 0;
+// Quirk(objc-abi): match NSInteger return encoding between LP64 (q) and ILP32 (l) when
+// registering MPRemoteCommandCenter target methods.
+// Cost: mismatched ObjC type encodings break runtime dispatch or argument inspection.
 #if defined(__LP64__)
 #define SMTC_OBJC_CMD_TYPES "q@:@"
 #else
@@ -572,6 +597,9 @@ uint64_t smtc_bridge_open_with_hwnd(SmtcSliceRo app_id, uint64_t hwnd_ptr) {
     pthread_mutex_init(&slot->mu, NULL);
 
     uint64_t handle = ((uint64_t)gen << 32) | (uint64_t)((uint32_t)idx + 1u);
+    // Quirk(macos-autorelease): wrap Objective-C calls in a manual NSAutoreleasePool because
+    // callers may run outside an AppKit event loop.
+    // Cost: autoreleased NSString, NSNumber, and NSData objects leak on every metadata update.
     void    *pool   = smtc_msg0(&slot->api, slot->api.get_class("NSAutoreleasePool"), "new");
     slot->target    = smtc_msg0(&slot->api, g_target_cls, "new");
     slot->now_playing_info = smtc_msg0(&slot->api, slot->api.get_class("NSMutableDictionary"), "new");
@@ -846,6 +874,9 @@ int32_t smtc_bridge_set_thumbnail(uint64_t handle, SmtcSliceRo img) {
                                            "initWithData:", ns_data) : NULL;
         if (ns_img) {
             SmtcCGSize sz = ((SmtcCGSize (*)(void *, void *))api->msg_send)(ns_img, api->sel_reg("size"));
+            // Defense(artwork-bounds): reject decoded NSImage objects with non-positive width
+            // or height before allocating MPMediaItemArtwork.
+            // Cost: invalid or zero-size image data can raise ObjC exceptions in MediaPlayer.
             if (sz.width > 0.0 && sz.height > 0.0) {
                 void *art_cls = api->get_class("MPMediaItemArtwork");
                 void *art     = NULL;

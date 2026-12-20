@@ -34,6 +34,9 @@ API in [`smtc.goose`](smtc.goose) backed by [`shim/smtc_abi.h`](shim/smtc_abi.h)
   command callbacks require an active Cocoa/CFRunLoop event loop in the host
   process).
 
+See [`docs/architecture.md`](docs/architecture.md) for the additive pure
+`smtc_session` state machine (`session/`) and internal glossary.
+
 ## Quick start
 
 ```goose
