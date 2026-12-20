@@ -84,6 +84,10 @@ jobs:
           fi
           "$CC" -std=c11 -Wall -Wextra -Werror tests/smtc_ring_test.c -o bin/smtc_ring_test -lm
           ./bin/smtc_ring_test
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            "$CC" -std=c11 -Wall -Wextra -Werror -mstackrealign tests/smtc_win_bridge_test.c shim/smtc_win_thumb.c -o bin/smtc_win_bridge_test -lm
+            ./bin/smtc_win_bridge_test
+          fi
       - uses: ./.github/actions/setup-goose
       - name: Install goose-lit v0.1.0
         shell: bash
