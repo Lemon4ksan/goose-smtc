@@ -102,7 +102,7 @@ Invariant checks enforced inside step:
 
 ### `shim/smtc_bridge.c`
 
-windows smtc bridge ([`shim/smtc_bridge.c:13`](../shim/smtc_bridge.c#L13))
+windows smtc bridge ([`shim/smtc_bridge.c:14`](../shim/smtc_bridge.c#L14))
 
 ```text
 Caller Thread                    STA/MTA Pump Thread (smtc_pump_thread)
@@ -193,24 +193,25 @@ Cost: cross-session button or seek events leak into active media.
 
 ### `shim/smtc_bridge.c`
 
-[`shim/smtc_bridge.c:275`](../shim/smtc_bridge.c#L275) (`dll-hijack`)
+[`shim/smtc_bridge.c:277`](../shim/smtc_bridge.c#L277) (`dll-hijack`)
 
 load system DLLs with LOAD_LIBRARY_SEARCH_SYSTEM32 before falling back to
 LoadLibraryW only on ERROR_INVALID_PARAMETER.
 
 Cost: searching the working directory first allows side-loaded DLL execution.
 
-[`shim/smtc_bridge.c:469`](../shim/smtc_bridge.c#L469) (`callback-uaf`)
+[`shim/smtc_bridge.c:510`](../shim/smtc_bridge.c#L510) (`callback-uaf`)
 
 increment g_slot_cb_in_flight before reading slot->live_gen so smtc_bridge_close
 waits until every in-flight COM callback exits.
 
 Cost: slot reset or reuse races with Invoke and corrupts the event ring.
 
-[`shim/smtc_bridge.c:1375`](../shim/smtc_bridge.c#L1375) (`poll-uaf`)
+[`shim/smtc_bridge.c:1418`](../shim/smtc_bridge.c#L1418) (`poll-uaf`)
 
-increment g_slot_cb_in_flight before checking live_gen and popping from
-slot->ring so smtc_bridge_close waits for active pollers to exit.
+increment g_slot_poll_in_flight before checking live_gen and popping from
+slot->ring so smtc_bridge_close waits for active pollers to exit without
+blocking callbacks.
 
 Cost: clearing the slot while polling races with smtc_ring_pop and reads stale
 state.
@@ -286,7 +287,7 @@ Cost: late OS callbacks could reach application state after close was requested.
 
 ### `shim/smtc_bridge.c`
 
-[`shim/smtc_bridge.c:239`](../shim/smtc_bridge.c#L239) (`file:shim/smtc_abi.h#L30`)
+[`shim/smtc_bridge.c:240`](../shim/smtc_bridge.c#L240) (`file:shim/smtc_abi.h#L30`)
 
 g_slots holds SMTC_MAX_SLOTS entries indexed by (handle_low - 1) and fenced by
 live_gen and g_slot_cb_in_flight.
@@ -294,7 +295,7 @@ live_gen and g_slot_cb_in_flight.
 Cost: freeing or reusing a slot while a COM callback or poll holds it causes
 use-after-free.
 
-[`shim/smtc_bridge.c:722`](../shim/smtc_bridge.c#L722) (`file:shim/smtc_bridge.c#L781`)
+[`shim/smtc_bridge.c:764`](../shim/smtc_bridge.c#L764) (`file:shim/smtc_bridge.c#L823`)
 
 snapshot and apply media_type_dirty before meta_dirty so DisplayUpdater updates
 the matching property group before Update().
@@ -302,10 +303,10 @@ the matching property group before Update().
 Cost: writing music or video properties under the previous type discards
 metadata.
 
-[`shim/smtc_bridge.c:1309`](../shim/smtc_bridge.c#L1309) (`file:shim/smtc_bridge.c#L472`)
+[`shim/smtc_bridge.c:1351`](../shim/smtc_bridge.c#L1351) (`file:shim/smtc_bridge.c#L510`)
 
-zero live_gen before waiting on idle_ev, thread exit, and g_slot_cb_in_flight to
-reach zero.
+zero live_gen before waiting on idle_ev, thread exit, and both
+g_slot_cb_in_flight and g_slot_poll_in_flight to reach zero.
 
 Cost: callbacks or callers could still mutate slot state or push events during
 teardown.
@@ -341,15 +342,15 @@ close.
 
 ### `shim/smtc_bridge.c`
 
-[`shim/smtc_bridge.c:353`](../shim/smtc_bridge.c#L353) (`win32-utf16`)
+[`shim/smtc_bridge.c:398`](../shim/smtc_bridge.c#L398) (`win32-utf16`)
 
-caps input UTF-8 bytes at dst_cap - 1 wchar units and drops trailing unpaired
-high surrogates after MultiByteToWideChar.
+caps input UTF-8 via smtc_utf8_prefix_for_utf16 to fit dst_cap - 1 UTF-16 units
+and drops trailing unpaired high surrogates after MultiByteToWideChar.
 
 Cost: leaving a lone high surrogate produces malformed UTF-16 passed to WinRT
 HSTRING.
 
-[`shim/smtc_bridge.c:409`](../shim/smtc_bridge.c#L409) (`winrt-agile`)
+[`shim/smtc_bridge.c:450`](../shim/smtc_bridge.c#L450) (`winrt-agile`)
 
 advertise IAgileObject so WinRT invokes ITypedEventHandler directly without
 marshaling back onto the STA window queue.
@@ -357,14 +358,14 @@ marshaling back onto the STA window queue.
 Cost: omitting IAgileObject forces cross-apartment marshaling or stalls
 callbacks on close.
 
-[`shim/smtc_bridge.c:864`](../shim/smtc_bridge.c#L864) (`winrt-apartment`)
+[`shim/smtc_bridge.c:906`](../shim/smtc_bridge.c#L906) (`winrt-apartment`)
 
 retry RoInitialize as multithreaded when single-threaded returns
 RPC_E_CHANGED_MODE on a thread already initialized in another apartment.
 
 Cost: aborting on RPC_E_CHANGED_MODE breaks SMTC activation inside MTA hosts.
 
-[`shim/smtc_bridge.c:924`](../shim/smtc_bridge.c#L924) (`win32-smtc`)
+[`shim/smtc_bridge.c:966`](../shim/smtc_bridge.c#L966) (`win32-smtc`)
 
 fall back from HWND_MESSAGE to a hidden WS_POPUP tool window when GetForWindow
 rejects a message-only window handle.

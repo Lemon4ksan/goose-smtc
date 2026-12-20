@@ -407,7 +407,7 @@ static long smtc_imp_rate(void *self, void *sel, void *ev) {
     if (!s) return SMTC_MAC_CMD_FAILED;
     if (ev) {
         float r = ((float (*)(void *, void *))s->api.msg_send)(ev, s->api.sel_reg("playbackRate"));
-        if (r == r && r > 0.0f) {
+        if (r == r && r > 0.0f && r <= 64.0f) {
             smtc_ring_push_rate(&s->ring, (double)r);
         }
     }

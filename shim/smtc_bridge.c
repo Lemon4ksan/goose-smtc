@@ -7,6 +7,7 @@
 
 #ifdef _WIN32
 
+#include <limits.h>
 #include <stdlib.h>
 #include "smtc_win_internal.h"
 
@@ -242,6 +243,7 @@ typedef struct {
 static SmtcSlot         g_slots[SMTC_MAX_SLOTS];
 static uint32_t         g_slot_gen[SMTC_MAX_SLOTS];
 static volatile int32_t g_slot_cb_in_flight[SMTC_MAX_SLOTS];
+static volatile int32_t g_slot_poll_in_flight[SMTC_MAX_SLOTS];
 static INIT_ONCE        g_table_once = INIT_ONCE_STATIC_INIT;
 static CRITICAL_SECTION g_table_mu;
 
@@ -338,9 +340,52 @@ static int smtc_load_win_api(SmtcWinApi *api) {
     return 1;
 }
 
+static size_t smtc_utf8_prefix_for_utf16(const uint8_t *data, size_t len, size_t max_wchars) {
+    size_t i     = 0u;
+    size_t units = 0u;
+    while (i < len && units < max_wchars) {
+        uint8_t b0 = data[i];
+        if (b0 < 0x80u) {
+            i += 1u;
+            units += 1u;
+        } else if (b0 >= 0xC2u && b0 <= 0xDFu && i + 1u < len && (data[i + 1u] & 0xC0u) == 0x80u) {
+            i += 2u;
+            units += 1u;
+        } else if (b0 >= 0xE0u && b0 <= 0xEFu && i + 2u < len &&
+                   (data[i + 1u] & 0xC0u) == 0x80u && (data[i + 2u] & 0xC0u) == 0x80u) {
+            uint8_t b1 = data[i + 1u];
+            if ((b0 == 0xE0u && b1 < 0xA0u) || (b0 == 0xEDu && b1 >= 0xA0u)) {
+                i += 1u;
+                units += 1u;
+            } else {
+                i += 3u;
+                units += 1u;
+            }
+        } else if (b0 >= 0xF0u && b0 <= 0xF4u && i + 3u < len &&
+                   (data[i + 1u] & 0xC0u) == 0x80u && (data[i + 2u] & 0xC0u) == 0x80u &&
+                   (data[i + 3u] & 0xC0u) == 0x80u) {
+            uint8_t b1 = data[i + 1u];
+            if ((b0 == 0xF0u && b1 < 0x90u) || (b0 == 0xF4u && b1 >= 0x90u)) {
+                i += 1u;
+                units += 1u;
+            } else {
+                if (units + 2u > max_wchars) {
+                    break;
+                }
+                i += 4u;
+                units += 2u;
+            }
+        } else {
+            i += 1u;
+            units += 1u;
+        }
+    }
+    return i;
+}
+
 static int smtc_utf8_to_utf16(SmtcSliceRo s, wchar_t *dst, size_t dst_cap, uint32_t *out_len) {
     *out_len = 0u;
-    if (dst_cap == 0u || s.len < 0) {
+    if (dst_cap == 0u || dst_cap - 1u > (size_t)INT_MAX || s.len < 0) {
         return 0;
     }
     dst[0] = L'\0';
@@ -350,20 +395,16 @@ static int smtc_utf8_to_utf16(SmtcSliceRo s, wchar_t *dst, size_t dst_cap, uint3
     if (!s.data) {
         return 0;
     }
-    // Quirk(win32-utf16): caps input UTF-8 bytes at dst_cap - 1 wchar units and drops trailing
-    // unpaired high surrogates after MultiByteToWideChar.
+    // Quirk(win32-utf16): caps input UTF-8 via smtc_utf8_prefix_for_utf16 to fit dst_cap - 1 UTF-16 units
+    // and drops trailing unpaired high surrogates after MultiByteToWideChar.
     // Cost: leaving a lone high surrogate produces malformed UTF-16 passed to WinRT HSTRING.
-    size_t ulen = (size_t)s.len;
-    if (ulen > dst_cap - 1u) {
-        ulen = dst_cap - 1u;
-        while (ulen > 0u && (s.data[ulen] & 0xC0u) == 0x80u) {
-            ulen--;
-        }
-    }
+    size_t max_wchars = dst_cap - 1u;
+    size_t in_len     = (uint64_t)s.len > (uint64_t)INT_MAX ? (size_t)INT_MAX : (size_t)s.len;
+    size_t ulen       = smtc_utf8_prefix_for_utf16(s.data, in_len, max_wchars);
     if (ulen == 0u) {
         return 1;
     }
-    int wn = MultiByteToWideChar(CP_UTF8, 0, (const char *)s.data, (int)ulen, dst, (int)(dst_cap - 1u));
+    int wn = MultiByteToWideChar(CP_UTF8, 0, (const char *)s.data, (int)ulen, dst, (int)max_wchars);
     if (wn <= 0) {
         dst[0] = L'\0';
         return 0;
@@ -495,7 +536,8 @@ static HRESULT STDMETHODCALLTYPE smtc_handler_invoke(void *This, void *sender, v
             case SMTC_EVENT_SET_RATE: {
                 SmtcRateArgs *ra   = (SmtcRateArgs *)args;
                 double        rate = 0.0;
-                if (SUCCEEDED(ra->lpVtbl->get_RequestedPlaybackRate(ra, &rate)) && rate == rate && rate > 0.0) {
+                if (SUCCEEDED(ra->lpVtbl->get_RequestedPlaybackRate(ra, &rate)) &&
+                    rate == rate && rate > 0.0 && rate <= 64.0) {
                     smtc_ring_push_rate(&h->slot->ring, rate);
                 }
                 break;
@@ -719,7 +761,7 @@ static int smtc_apply_pending(
     uint32_t artist_len = 0u;
     uint32_t album_len  = 0u;
 
-    // Invariant(file:shim/smtc_bridge.c#L781): snapshot and apply media_type_dirty before
+    // Invariant(file:shim/smtc_bridge.c#L823): snapshot and apply media_type_dirty before
     // meta_dirty so DisplayUpdater updates the matching property group before Update().
     // Cost: writing music or video properties under the previous type discards metadata.
     EnterCriticalSection(&slot->data_mu);
@@ -1306,8 +1348,8 @@ void smtc_bridge_close(uint64_t handle) {
         smtc_unlock_table();
         return;
     }
-    // Invariant(file:shim/smtc_bridge.c#L472): zero live_gen before waiting on idle_ev, thread
-    // exit, and g_slot_cb_in_flight to reach zero.
+    // Invariant(file:shim/smtc_bridge.c#L510): zero live_gen before waiting on idle_ev, thread
+    // exit, and both g_slot_cb_in_flight and g_slot_poll_in_flight to reach zero.
     // Cost: callbacks or callers could still mutate slot state or push events during teardown.
     slot->closing = 1u;
     smtc_store_u32_rel(&slot->live_gen, 0u);
@@ -1327,7 +1369,8 @@ void smtc_bridge_close(uint64_t handle) {
     if (thread) {
         (void)smtc_wait_event_pumping(thread, INFINITE, pump_ext);
     }
-    while (smtc_load_i32_acq(&g_slot_cb_in_flight[idx]) > 0) {
+    while (smtc_load_i32_acq(&g_slot_cb_in_flight[idx]) > 0 ||
+           smtc_load_i32_acq(&g_slot_poll_in_flight[idx]) > 0) {
         Sleep(0u);
     }
 
@@ -1372,10 +1415,10 @@ int32_t smtc_bridge_poll_event(
         return 0;
     }
     SmtcSlot *slot = &g_slots[idx];
-    // Defense(poll-uaf): increment g_slot_cb_in_flight before checking live_gen and popping
-    // from slot->ring so smtc_bridge_close waits for active pollers to exit.
+    // Defense(poll-uaf): increment g_slot_poll_in_flight before checking live_gen and popping
+    // from slot->ring so smtc_bridge_close waits for active pollers to exit without blocking callbacks.
     // Cost: clearing the slot while polling races with smtc_ring_pop and reads stale state.
-    (void)smtc_inc_i32(&g_slot_cb_in_flight[idx]);
+    (void)smtc_inc_i32(&g_slot_poll_in_flight[idx]);
     int              popped = 0;
     SmtcEventPayload ev;
     if (smtc_load_u32_acq(&slot->live_gen) == gen &&
@@ -1383,7 +1426,7 @@ int32_t smtc_bridge_poll_event(
         smtc_load_u32_acq(&slot->live_gen) == gen) {
         popped = 1;
     }
-    (void)smtc_dec_i32(&g_slot_cb_in_flight[idx]);
+    (void)smtc_dec_i32(&g_slot_poll_in_flight[idx]);
     if (!popped) {
         return 0;
     }

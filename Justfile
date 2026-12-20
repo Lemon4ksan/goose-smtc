@@ -44,7 +44,7 @@ test-c:
 
 [windows]
 test-c:
-    New-Item -ItemType Directory -Force -Path bin | Out-Null; gcc -std=c11 -Wall -Wextra -Werror tests/smtc_ring_test.c -o bin/smtc_ring_test.exe -lm; ./bin/smtc_ring_test.exe
+    New-Item -ItemType Directory -Force -Path bin | Out-Null; gcc -std=c11 -Wall -Wextra -Werror tests/smtc_ring_test.c -o bin/smtc_ring_test.exe -lm; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; ./bin/smtc_ring_test.exe; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; gcc -std=c11 -Wall -Wextra -Werror -mstackrealign tests/smtc_win_bridge_test.c shim/smtc_win_thumb.c -o bin/smtc_win_bridge_test.exe -lm; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; ./bin/smtc_win_bridge_test.exe
 
 crap target="." threshold="25.0":
     goose-lit crap "{{ target }}" --threshold {{ threshold }}
