@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.2.0](https://github.com/Lemon4ksan/goose-smtc/compare/v0.1.0...v0.2.0) (2026-12-21)
+
+
+### Features
+
+* add session/ vertical slice, logbook docs, AGENTS.md, and harness fixes ([#2](https://github.com/Lemon4ksan/goose-smtc/issues/2)) ([2b3cba5](https://github.com/Lemon4ksan/goose-smtc/commit/2b3cba51441d16d362813c824422e83181c71991))
+
+
+### Bug Fixes
+
+* fix UTF-8 truncation, callback rate cap, and poll counter isolation ([#3](https://github.com/Lemon4ksan/goose-smtc/issues/3)) ([a799f77](https://github.com/Lemon4ksan/goose-smtc/commit/a799f770e19258703707502e5ce6bdcbf319073f))
+
 ## 0.1.0 (2026-12-15)
 
 
