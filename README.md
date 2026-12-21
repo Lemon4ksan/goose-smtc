@@ -1,41 +1,13 @@
 # goose-smtc
 
-[![Goose Language](https://img.shields.io/badge/lang-goose-blue.svg?style=flat-square)](https://github.com/aardappel/goose)
-[![License](https://img.shields.io/badge/license-Apache%202.0-lightgrey.svg?style=flat-square)](LICENSE)
-[![CI](https://img.shields.io/github/actions/workflow/status/Lemon4ksan/goose-smtc/ci.yml?branch=main&style=flat-square)](https://github.com/Lemon4ksan/goose-smtc/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/Lemon4ksan/goose-smtc?style=flat-square)](https://github.com/Lemon4ksan/goose-smtc/releases)
+<p>
+  <a href="https://github.com/Lemon4ksan/goose-smtc/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/Lemon4ksan/goose-smtc/ci.yml?branch=main&style=flat-square" alt="CI"></a>
+  <a href="https://github.com/Lemon4ksan/goose-smtc/releases"><img src="https://img.shields.io/github/v/release/Lemon4ksan/goose-smtc?style=flat-square" alt="Release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache%202.0-lightgrey.svg?style=flat-square" alt="License"></a>
+  <a href="https://github.com/aardappel/goose"><img src="https://img.shields.io/badge/goose-v2026.5+-1f2328.svg?style=flat-square" alt="Goose"></a>
+</p>
 
-System Media Transport Controls (`namespace smtc;`) for the
-[Goose programming language](https://github.com/aardappel/goose) (`v2026.5+`;
-Linux x64, macOS arm64, Windows x64), backed by thin C11 dynamic OS bridges
-with zero link-time OS SDK dependencies across Windows (WinRT SMTC), Linux
-(MPRIS2 over `libdbus-1`), and macOS (`MPNowPlayingInfoCenter` /
-`MPRemoteCommandCenter`).
-
-## Architecture
-
-`goose-smtc` exposes an opaque generational handle (`SmtcContext`) and UFCS
-API in [`smtc.goose`](smtc.goose) backed by [`shim/smtc_abi.h`](shim/smtc_abi.h):
-
-- **Windows** ([`shim/smtc_bridge.c`](shim/smtc_bridge.c), [`shim/smtc_win_thumb.c`](shim/smtc_win_thumb.c)):
-  dynamically loads `combase.dll`, `ole32.dll`, `user32.dll`, and `shell32.dll`
-  at runtime using pure C11 COM vtables (`-std=c11 -Wall -Wextra -mstackrealign`),
-  attaching to a caller `HWND` or owned background window via
-  `ISystemMediaTransportControlsInterop::GetForWindow`, supporting
-  `ISystemMediaTransportControls2` (timeline, shuffle, repeat, rate),
-  WinRT `InMemoryRandomAccessStream` thumbnails, and agile COM callbacks into
-  a lock-free `SmtcEventRing` polled by `poll_event` / `poll_button`.
-- **Linux** ([`shim/smtc_linux.c`](shim/smtc_linux.c)): dynamically loads
-  `libdbus-1.so.3` via `dlopen` and exposes MPRIS2 (`org.mpris.MediaPlayer2` +
-  `org.mpris.MediaPlayer2.Player`) over the session D-Bus.
-- **macOS** ([`shim/smtc_macos.c`](shim/smtc_macos.c)): dynamically loads
-  `libobjc`, `Foundation`, `AppKit`, and `MediaPlayer` frameworks via `dlopen`
-  to drive `MPNowPlayingInfoCenter` and `MPRemoteCommandCenter` (remote
-  command callbacks require an active Cocoa/CFRunLoop event loop in the host
-  process).
-
-See [`docs/architecture.md`](docs/architecture.md) for the additive pure
-`smtc_session` state machine (`session/`) and internal glossary.
+Cross-platform System Media Transport Controls (`namespace smtc;`) for [Goose](https://github.com/aardappel/goose) (`v2026.5+`), with zero link-time OS SDK dependencies.
 
 ## Quick start
 
@@ -58,6 +30,16 @@ fn main() {
 }
 ```
 
+## Platform backends
+
+`SmtcContext` exposes generational handles and a lock-free `SmtcEventRing` over dynamic C11 bridges (`shim/smtc_abi.h`):
+
+| Platform | Dynamic loader / API | Details |
+| :--- | :--- | :--- |
+| Windows | `combase.dll`, `ole32.dll`, `user32.dll`, `shell32.dll` | Pure C11 COM vtables for WinRT `ISystemMediaTransportControls2` (timeline, shuffle, repeat, rate, thumbnails). |
+| Linux | `libdbus-1.so.3` (`dlopen`) | MPRIS2 (`org.mpris.MediaPlayer2` + `.Player`) over session D-Bus. |
+| macOS | `libobjc`, `Foundation`, `AppKit`, `MediaPlayer` | `MPNowPlayingInfoCenter` and `MPRemoteCommandCenter` (callbacks need active Cocoa/CFRunLoop). |
+
 ## Verification
 
 ```bash
@@ -69,9 +51,10 @@ just test-c
 just lint
 ```
 
+See [`docs/architecture.md`](docs/architecture.md) for the pure `smtc_session` state machine (`session/`).
+
 ## License
 
-`goose-smtc` uses the Apache License, Version 2.0. See [LICENSE](LICENSE) for
-details.
+Apache License 2.0. See [LICENSE](LICENSE).
 
 Copyright (c) 2026 Lemon4ksan (Komolov Arsenii).
